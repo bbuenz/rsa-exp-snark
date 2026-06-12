@@ -1,0 +1,31 @@
+diff --git a/garuda/src/epc/multilinear.rs b/garuda/src/epc/multilinear.rs
+index 8ae9645..d91ffed 100644
+--- a/garuda/src/epc/multilinear.rs
++++ b/garuda/src/epc/multilinear.rs
+@@ -430,7 +430,7 @@ impl<E: Pairing> EPC<E::ScalarField> for MultilinearEPC<E> {
+             let left_inputs = proof
+                 .0
+                 .iter()
+-                .map(|x| E::G1Prepared::from(-*x))
++                .map(|x| E::G1Prepared::from(-x.into_group()))
+                 .collect::<Vec<_>>();
+             let right_inputs = vk.powers_of_h_prep.clone();
+             (left_inputs, right_inputs)
+@@ -513,7 +513,7 @@ impl<E: Pairing> EPC<E::ScalarField> for MultilinearEPC<E> {
+                 let left_inputs = proof
+                     .0
+                     .iter()
+-                    .map(|x| E::G1Prepared::from(-*x))
++                    .map(|x| E::G1Prepared::from(-x.into_group()))
+                     .collect::<Vec<_>>();
+                 let right_inputs = vk.powers_of_h_prep.clone();
+                 (left_inputs, right_inputs)
+@@ -626,7 +626,7 @@ impl<E: Pairing> MultilinearEPC<E> {
+             .iter()
+             .map(|comm| comm.g_product.into())
+             .collect::<Vec<E::G1Prepared>>();
+-        pairing_lefts.push((-consistency_comm).into());
++        pairing_lefts.push(E::G1Prepared::from(-consistency_comm.into_group()));
+         let mut pairing_rights = vk.consistency_vk_prep.clone();
+         pairing_rights.push(vk.h_prep.clone());
+         let result = E::multi_pairing(pairing_lefts, pairing_rights).is_zero();

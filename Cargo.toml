@@ -1,0 +1,43 @@
+[package]
+name = "rsa-exp-snark"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+garuda = { path = "../garuda-pari/garuda" }
+pari = { path = "../garuda-pari/pari" }
+ark-r1cs-std = { path = "../r1cs-std", features = ["std"] }
+ark-relations = { git = "https://github.com/arkworks-rs/snark.git", features = ["std"] }
+ark-bls12-381 = { version = "0.5.0", features = ["curve"] }
+ark-ff = { version = "0.5.0", features = ["std"] }
+ark-std = { version = "0.5.0", features = ["std"] }
+num-bigint = "0.4"
+# garuda uses `ark_std::rand::thread_rng()`; enable the gated rand features on
+# the shared rand build via feature unification.
+rand = { version = "0.8", features = ["std", "std_rng"] }
+# thread_bench builds a 1-thread pool to measure single-threaded proving.
+rayon = "1"
+
+# The whole build must agree on a single `ark-r1cs-std`: garuda/pari reach it
+# through `ark-crypto-primitives` (git), which pins the same upstream commit the
+# local checkout is on. Redirect both the git and crates.io sources to the
+# local working copy that contains the RSA circuit.
+[patch."https://github.com/arkworks-rs/r1cs-std.git"]
+ark-r1cs-std = { path = "../r1cs-std" }
+
+# crypto-primitives master moved to the unreleased algebra 0.6 API (`SmallFp`);
+# ../crypto-primitives is a checkout of 39fb17b, the last rev on the ark-* 0.5
+# stack (GR1CS support included).
+[patch."https://github.com/arkworks-rs/crypto-primitives.git"]
+ark-crypto-primitives = { path = "../crypto-primitives/crypto-primitives" }
+
+[patch.crates-io]
+ark-r1cs-std = { path = "../r1cs-std" }
+ark-relations = { git = "https://github.com/arkworks-rs/snark.git" }
+ark-crypto-primitives = { path = "../crypto-primitives/crypto-primitives" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug-assertions = false

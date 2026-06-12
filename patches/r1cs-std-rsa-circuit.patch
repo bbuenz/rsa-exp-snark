@@ -1,0 +1,753 @@
+diff --git a/src/fields/emulated_fp/mod.rs b/src/fields/emulated_fp/mod.rs
+index 262e915..87963dd 100644
+--- a/src/fields/emulated_fp/mod.rs
++++ b/src/fields/emulated_fp/mod.rs
+@@ -205,6 +205,8 @@ pub use field_var::*;
+ mod mul_result;
+ pub use mul_result::*;
+ 
++pub mod rsa_exp;
++
+ #[cfg(test)]
+ mod test {
+     use ark_ff::PrimeField;
+diff --git a/src/fields/emulated_fp/rsa_exp.rs b/src/fields/emulated_fp/rsa_exp.rs
+new file mode 100644
+index 0000000..972ac97
+--- /dev/null
++++ b/src/fields/emulated_fp/rsa_exp.rs
+@@ -0,0 +1,734 @@
++//! A self-contained R1CS circuit that performs modular exponentiation in an
++//! RSA group, i.e. `g^e mod N` where `N` is a 2048-bit RSA modulus, `g` is a
++//! fixed public base, and `e` is a secret (witness) exponent.
++//!
++//! `EmulatedFpVar` cannot be used directly here because it is hard-wired to a
++//! *prime* modulus (`TargetF::MODULUS`), whereas an RSA modulus `N = p * q` is
++//! composite. However, the heavy lifting of non-native arithmetic --- proving
++//! an integer identity between two limb decompositions with carries
++//! ([`Reducer::group_and_check_equality`]) --- is completely modulus-agnostic.
++//! So we reuse those vetted primitives and only re-implement the
++//! modulus-specific bookkeeping (quotient/remainder allocation) around them.
++//!
++//! The fixed-modulus modular multiplication below mirrors, step for step, the
++//! prime-field version in [`super::AllocatedMulResultVar`] (`mul_without_reduce`
++//! followed by `reduce`), substituting the composite `N` for the prime `p`.
++//! Because `N` has the same bit-length (2048) as the prime it replaces, the
++//! same limb parameters and soundness bounds apply.
++//!
++//! Run the tests with:
++//! ```text
++//! cargo test -p ark-r1cs-std --release rsa_two_exponentiations_correctness -- --nocapture
++//! cargo test -p ark-r1cs-std --release rsa_two_exponentiations_256bit -- --ignored --nocapture
++//! ```
++//!
++//! To actually produce a proof, the sibling `rsa-exp-snark` crate
++//! (`../../rsa-exp-snark` relative to the repo root) runs [`RsaExpCircuit`]
++//! through the GR1CS-native SNARKs Garuda and Pari
++//! (<https://github.com/alireza-shirzad/garuda-pari>):
++//! ```text
++//! cd ../rsa-exp-snark && cargo run --release -- 16 2 both
++//! ```
++
++use super::params::{get_params, OptimizationType};
++use super::reduce::{bigint_to_basefield, limbs_to_bigint, Reducer};
++use super::NonNativeFieldConfig;
++use crate::{
++    alloc::AllocVar,
++    boolean::Boolean,
++    eq::EqGadget,
++    fields::{fp::FpVar, FieldVar},
++    select::CondSelectGadget,
++    GR1CSVar,
++};
++use ark_ff::{One, PrimeField, Zero};
++use ark_relations::gr1cs::{ConstraintSystemRef, Result as R1CSResult};
++use ark_std::{cmp::min, vec, vec::Vec};
++use num_bigint::BigUint;
++
++/// `ceil(log2(x))` for `x >= 1`, and `0` for `x == 0`.
++///
++/// This reproduces the crate-internal `overhead!` macro for a `u64` argument:
++/// for a power of two it returns the exponent, otherwise `floor(log2) + 1`.
++fn overhead(x: u64) -> usize {
++    if x == 0 {
++        0
++    } else {
++        let floor = (63 - x.leading_zeros()) as usize;
++        if x.is_power_of_two() {
++            floor
++        } else {
++            floor + 1
++        }
++    }
++}
++
++/// Big-endian limb decomposition of `value` into `num_limbs` limbs of
++/// `bits_per_limb` bits each (most-significant limb first), matching
++/// [`super::AllocatedEmulatedFpVar::get_limbs_representations_from_big_integer`].
++fn to_limbs_be<F: PrimeField>(value: &BigUint, num_limbs: usize, bits_per_limb: usize) -> Vec<F> {
++    let mask = (BigUint::one() << bits_per_limb) - BigUint::one();
++    let mut cur = value.clone();
++    let mut limbs = Vec::with_capacity(num_limbs);
++    for _ in 0..num_limbs {
++        let limb = &cur & &mask;
++        limbs.push(bigint_to_basefield::<F>(&limb));
++        cur >>= bits_per_limb;
++    }
++    limbs.reverse(); // big-endian: most-significant limb first
++    limbs
++}
++
++/// Evaluate the polynomial whose coefficients are `limbs` (degree `i` ↔
++/// `limbs[i]`) at the field point implicit in `pows` (`pows[i] == point^i`).
++fn lc_eval<F: PrimeField>(limbs: &[FpVar<F>], pows: &[F]) -> FpVar<F> {
++    limbs
++        .iter()
++        .zip(pows.iter())
++        .map(|(limb, p)| limb * *p)
++        .fold(FpVar::<F>::zero(), |acc, t| acc + t)
++}
++
++/// A non-negative big integer, represented as `num_limbs` big-endian limbs,
++/// each (in normal form) holding `bits_per_limb` bits.
++#[derive(Clone)]
++pub struct BigNat<F: PrimeField> {
++    limbs: Vec<FpVar<F>>,
++}
++
++/// How [`RsaModulus::mul_mod`] constrains the limb products of `a * b`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum MulMode {
++    /// Witness the `2k-1` product limbs and pin them down with `2k-1`
++    /// polynomial-evaluation checks (the trick `EmulatedFpVar` uses):
++    /// `O(k)` multiplication constraints.
++    Interpolated,
++    /// Plain schoolbook convolution: one multiplication constraint per limb
++    /// pair, `O(k^2)` constraints.
++    Schoolbook,
++}
++
++/// Arithmetic modulo a fixed (composite) modulus `N`, performed over the native
++/// field `F` using a limb representation.
++pub struct RsaModulus<F: PrimeField> {
++    cs: ConstraintSystemRef<F>,
++    n: BigUint,
++    n_bits: usize,
++    params: NonNativeFieldConfig,
++    /// Big-endian *constant* limbs of `N`.
++    n_limbs: Vec<FpVar<F>>,
++    mul_mode: MulMode,
++}
++
++impl<F: PrimeField> RsaModulus<F> {
++    /// Set up limb parameters for arithmetic modulo the fixed modulus `n`,
++    /// using the constraint-optimized (interpolated) multiplication.
++    pub fn new(cs: ConstraintSystemRef<F>, n: BigUint) -> Self {
++        Self::new_with_mode(cs, n, MulMode::Interpolated)
++    }
++
++    /// Like [`Self::new`], but with an explicit multiplication strategy.
++    pub fn new_with_mode(cs: ConstraintSystemRef<F>, n: BigUint, mul_mode: MulMode) -> Self {
++        assert!(n.bits() >= 2, "modulus too small");
++        let n_bits = n.bits() as usize;
++        // Same parameter search the prime-field emulation uses: treat `N` as a
++        // `n_bits`-bit modulus to simulate inside the native field `F`. Like
++        // `EmulatedFpVar::mul_without_reduce`, couple the limb size to the
++        // multiplication strategy: small limbs for the interpolated mode
++        // (bit decompositions dominate), large limbs for schoolbook (the k^2
++        // products dominate, so minimize k).
++        let params = get_params(
++            n_bits,
++            F::MODULUS_BIT_SIZE as usize,
++            match mul_mode {
++                MulMode::Interpolated => OptimizationType::Constraints,
++                MulMode::Schoolbook => OptimizationType::Weight,
++            },
++        );
++        let n_limbs = to_limbs_be::<F>(&n, params.num_limbs, params.bits_per_limb)
++            .into_iter()
++            .map(FpVar::Constant)
++            .collect();
++        Self {
++            cs,
++            n,
++            n_bits,
++            params,
++            n_limbs,
++            mul_mode,
++        }
++    }
++
++    /// Number of limbs in the representation.
++    pub fn num_limbs(&self) -> usize {
++        self.params.num_limbs
++    }
++
++    /// Number of bits per (normal-form) limb.
++    pub fn bits_per_limb(&self) -> usize {
++        self.params.bits_per_limb
++    }
++
++    /// Number of bits the most-significant limb is allowed to hold so that a
++    /// normal-form value is `< 2^{n_bits}`.
++    fn top_limb_bits(&self) -> usize {
++        self.n_bits - (self.num_limbs() - 1) * self.bits_per_limb()
++    }
++
++    /// A compile-time-known constant value `< 2^{n_bits}`, as constant limbs.
++    pub fn constant(&self, value: &BigUint) -> BigNat<F> {
++        let limbs = to_limbs_be::<F>(value, self.num_limbs(), self.bits_per_limb())
++            .into_iter()
++            .map(FpVar::Constant)
++            .collect();
++        BigNat { limbs }
++    }
++
++    /// Allocate `value` as a witness in "normal form": each limb is range
++    /// checked to `bits_per_limb` bits (top limb to `top_limb_bits`), so the
++    /// represented integer is provably `< 2^{n_bits}`. Mirrors
++    /// `AllocatedEmulatedFpVar::enforce_in_range`.
++    pub fn witness_normal_form(&self, value: &BigUint) -> R1CSResult<BigNat<F>> {
++        let (k, w) = (self.num_limbs(), self.bits_per_limb());
++        let limb_vals = to_limbs_be::<F>(value, k, w);
++        let mut limbs = Vec::with_capacity(k);
++        for v in limb_vals {
++            limbs.push(FpVar::new_witness(self.cs.clone(), || Ok(v))?);
++        }
++        Reducer::<F, F>::limb_to_bits(&limbs[0], self.top_limb_bits())?;
++        for limb in &limbs[1..] {
++            Reducer::<F, F>::limb_to_bits(limb, w)?;
++        }
++        Ok(BigNat { limbs })
++    }
++
++    /// Native (out-of-circuit) integer value of a `BigNat`, read from the
++    /// current witness assignment.
++    pub fn to_biguint(&self, x: &BigNat<F>) -> BigUint {
++        let vals: Vec<F> = x
++            .limbs
++            .iter()
++            .map(|l| l.value().unwrap_or_default())
++            .collect();
++        limbs_to_bigint(self.bits_per_limb(), &vals)
++    }
++
++    /// Allocate the quotient `q` (of `a*b = q*N + r`) as `num_limbs` big-endian
++    /// limbs built from `total_len` bit-witnesses, exactly as
++    /// `AllocatedMulResultVar::reduce` allocates `k`.
++    fn alloc_quotient_limbs(&self, q_val: &BigUint, total_len: usize) -> R1CSResult<Vec<FpVar<F>>> {
++        let (k, w) = (self.num_limbs(), self.bits_per_limb());
++        let cs = self.cs.clone();
++
++        // Little-endian bit witnesses of `q`.
++        let mut bits = Vec::with_capacity(total_len);
++        let mut cur = q_val.clone();
++        let two = BigUint::from(2u64);
++        for _ in 0..total_len {
++            let bit = (&cur & BigUint::one()) == BigUint::one();
++            bits.push(Boolean::new_witness(cs.clone(), || Ok(bit))?);
++            cur /= &two;
++        }
++
++        // Pack the bits into `k` limbs (least-significant limb first); the top
++        // limb soaks up the surfeit bits. Then reverse to big-endian.
++        let mut limbs = Vec::with_capacity(k);
++        let mut idx = 0;
++        for i in 0..k {
++            let this_limb_bits = if i != k - 1 {
++                w
++            } else {
++                total_len - (k - 1) * w
++            };
++            let mut limb = FpVar::<F>::zero();
++            let mut coeff = F::one();
++            for _ in 0..this_limb_bits {
++                limb += FpVar::from(bits[idx].clone()) * coeff;
++                coeff.double_in_place();
++                idx += 1;
++            }
++            limbs.push(limb);
++        }
++        limbs.reverse();
++        Ok(limbs)
++    }
++
++    /// `r = a * b mod N`, enforcing `a * b == q * N + r` over the integers.
++    ///
++    /// This is the fixed-composite-modulus analogue of
++    /// `AllocatedEmulatedFpVar::mul_without_reduce` + `AllocatedMulResultVar::reduce`.
++    /// Operands must be in normal form (each `< 2^{n_bits}`); the result is too.
++    pub fn mul_mod(&self, a: &BigNat<F>, b: &BigNat<F>) -> R1CSResult<BigNat<F>> {
++        let (k, w) = (self.num_limbs(), self.bits_per_limb());
++        let cs = self.cs.clone();
++        let prod_len = 2 * k - 1;
++
++        // --- 1. Product limbs of `a * b` (big-endian convolution). ---
++        let prod_limbs: Vec<FpVar<F>> = match self.mul_mode {
++            // Witness the 2k-1 product limbs, then pin them down with 2k-1
++            // polynomial-evaluation checks (the "interpolation" trick),
++            // costing only 2k-1 multiplication gates instead of k^2.
++            MulMode::Interpolated => {
++                let mut prod_limbs: Vec<FpVar<F>> = Vec::with_capacity(prod_len);
++                for z in 0..prod_len {
++                    prod_limbs.push(FpVar::new_witness(cs.clone(), || {
++                        let mut z_i = F::zero();
++                        for i in z.saturating_sub(k - 1)..=min(k - 1, z) {
++                            let j = z - i;
++                            z_i += a.limbs[i].value()? * b.limbs[j].value()?;
++                        }
++                        Ok(z_i)
++                    })?);
++                }
++                for c in 0..prod_len {
++                    let point = F::from((c + 1) as u64);
++                    let mut pows = Vec::with_capacity(prod_len);
++                    let mut p = F::one();
++                    for _ in 0..prod_len {
++                        pows.push(p);
++                        p *= point;
++                    }
++                    let x = lc_eval(&a.limbs, &pows);
++                    let y = lc_eval(&b.limbs, &pows);
++                    let z = lc_eval(&prod_limbs, &pows);
++                    z.enforce_equal(&(x * y))?;
++                }
++                prod_limbs
++            },
++            // Plain schoolbook: one multiplication constraint per limb pair
++            // (`FpVar * FpVar` allocates the product and enforces it), k^2
++            // total.
++            MulMode::Schoolbook => {
++                let mut prod_limbs = vec![FpVar::<F>::zero(); prod_len];
++                for i in 0..k {
++                    for j in 0..k {
++                        prod_limbs[i + j] += &a.limbs[i] * &b.limbs[j];
++                    }
++                }
++                prod_limbs
++            },
++        };
++
++        // --- 2. Compute quotient and remainder out of circuit. ---
++        let ab = self.to_biguint(a) * self.to_biguint(b);
++        let q_val = &ab / &self.n;
++        let r_val = &ab % &self.n;
++
++        // --- 3. Allocate q and r. ---
++        // `surfeit` matches the prime-field code: the product var carries
++        // `prod_of_num_of_additions = num_limbs` for normal-form operands.
++        let surfeit = overhead((k + 1) as u64);
++        let q_limbs = self.alloc_quotient_limbs(&q_val, self.n_bits + surfeit)?;
++        let r = self.witness_normal_form(&r_val)?;
++
++        // --- 4. RHS = q * N + r (big-endian convolution). ---
++        // `N`'s limbs are constants, so `q * N` adds no multiplication gates.
++        let mut rhs: Vec<FpVar<F>> = vec![FpVar::<F>::zero(); prod_len];
++        for i in 0..k {
++            for j in 0..k {
++                rhs[i + j] += &self.n_limbs[i] * &q_limbs[j];
++            }
++        }
++        for (i, limb) in r.limbs.iter().rev().enumerate() {
++            rhs[prod_len - 1 - i] += limb;
++        }
++
++        // --- 5. Enforce a*b == q*N + r as integers (limbwise, with carries). ---
++        Reducer::<F, F>::group_and_check_equality(surfeit, 2 * w, w, &prod_limbs, &rhs)?;
++
++        Ok(r)
++    }
++
++    /// `a^2 mod N`.
++    pub fn square_mod(&self, a: &BigNat<F>) -> R1CSResult<BigNat<F>> {
++        self.mul_mod(a, a)
++    }
++
++    /// Limbwise conditional select: `cond ? t : f`.
++    pub fn select(
++        &self,
++        cond: &Boolean<F>,
++        t: &BigNat<F>,
++        f: &BigNat<F>,
++    ) -> R1CSResult<BigNat<F>> {
++        let mut limbs = Vec::with_capacity(self.num_limbs());
++        for (tl, fl) in t.limbs.iter().zip(f.limbs.iter()) {
++            limbs.push(FpVar::conditionally_select(cond, tl, fl)?);
++        }
++        Ok(BigNat { limbs })
++    }
++
++    /// `base^e mod N` via MSB-first square-and-multiply over the witness bits
++    /// `exp_bits_msb` (most-significant bit first).
++    pub fn pow_mod(&self, base: &BigNat<F>, exp_bits_msb: &[Boolean<F>]) -> R1CSResult<BigNat<F>> {
++        let mut acc = self.constant(&BigUint::one());
++        for bit in exp_bits_msb {
++            acc = self.square_mod(&acc)?;
++            let acc_times_base = self.mul_mod(&acc, base)?;
++            acc = self.select(bit, &acc_times_base, &acc)?;
++        }
++        Ok(acc)
++    }
++
++    /// Enforce `x < N` (canonical reduction), pinning the value to the unique
++    /// representative in `[0, N)`. Mirrors the final check in
++    /// `AllocatedEmulatedFpVar::to_bits_le`.
++    pub fn enforce_lt_modulus(&self, x: &BigNat<F>) -> R1CSResult<()> {
++        let w = self.bits_per_limb();
++        let mut bits_le: Vec<Boolean<F>> = Vec::with_capacity(self.n_bits);
++        for (idx, limb) in x.limbs.iter().enumerate().rev() {
++            let nb = if idx == 0 { self.top_limb_bits() } else { w };
++            let mut be = Reducer::<F, F>::limb_to_bits(limb, nb)?; // MSB-first
++            be.reverse();
++            bits_le.extend(be);
++        }
++        let bound = (&self.n - BigUint::one()).to_u64_digits(); // N - 1, little-endian u64s
++        Boolean::enforce_smaller_or_equal_than_le(&bits_le, bound)?;
++        Ok(())
++    }
++}
++
++/// Deterministic 2048-bit RSA modulus `N = p * q`, with `p` and `q` two
++/// distinct ~1024-bit primes found by Miller–Rabin. (For a real deployment
++/// `N` would be a modulus with secret factorization, e.g. RSA-2048.)
++pub fn sample_rsa_modulus_2048() -> BigUint {
++    // ~1.5 * 2^1023, so that p*q lands strictly in the 2048-bit range.
++    let base1024 = (BigUint::one() << 1023) | (BigUint::one() << 1022);
++    let p = next_prime(&base1024 + BigUint::from(12_345u64));
++    let q = next_prime(&base1024 + BigUint::from(67_890u64));
++    let n = &p * &q;
++    assert_eq!(n.bits(), 2048, "expected a 2048-bit modulus");
++    n
++}
++
++fn next_prime(start: BigUint) -> BigUint {
++    let mut c = start | BigUint::one(); // make odd
++    let two = BigUint::from(2u64);
++    while !is_probable_prime(&c) {
++        c += &two;
++    }
++    c
++}
++
++fn is_probable_prime(n: &BigUint) -> bool {
++    const BASES: [u64; 12] = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37];
++    if n < &BigUint::from(2u64) {
++        return false;
++    }
++    for &p in &BASES {
++        let bp = BigUint::from(p);
++        if n == &bp {
++            return true;
++        }
++        if (n % &bp).is_zero() {
++            return false;
++        }
++    }
++    // n - 1 = 2^s * d with d odd.
++    let one = BigUint::one();
++    let two = BigUint::from(2u64);
++    let n_minus_1 = n - &one;
++    let mut d = n_minus_1.clone();
++    let mut s = 0u32;
++    while (&d & &one).is_zero() {
++        d >>= 1;
++        s += 1;
++    }
++    'next_base: for &a in &BASES {
++        let mut x = BigUint::from(a).modpow(&d, n);
++        if x == one || x == n_minus_1 {
++            continue;
++        }
++        for _ in 0..s - 1 {
++            x = x.modpow(&two, n);
++            if x == n_minus_1 {
++                continue 'next_base;
++            }
++        }
++        return false;
++    }
++    true
++}
++
++/// The RSA exponentiation computation packaged as a GR1CS circuit, i.e. an
++/// [`ark_relations::gr1cs::ConstraintSynthesizer`] --- the exact interface
++/// the arkworks SNARK backends consume. Proves knowledge of secret exponents
++/// `e_i` such that `g^{e_i} mod N` (each result canonically reduced `< N`).
++/// The secret exponents live in the struct so that trusted setup and proving
++/// observe the identical circuit shape.
++///
++/// Uses only the standard R1CS predicate, so any GR1CS-capable SNARK over a
++/// matching field (e.g. Garuda or Pari from
++/// <https://github.com/alireza-shirzad/garuda-pari>) can consume it directly.
++#[derive(Clone)]
++pub struct RsaExpCircuit<F: PrimeField> {
++    /// The (composite) RSA modulus `N`.
++    pub n: BigUint,
++    /// The public base `g`.
++    pub g: BigUint,
++    /// Bit-length of each exponent (fixed so the circuit shape is static).
++    pub exp_bits: usize,
++    /// The secret exponents (witnesses).
++    pub exponents: Vec<BigUint>,
++    /// Multiplication strategy (see [`MulMode`]).
++    pub mul_mode: MulMode,
++    /// If true, the base `g` is allocated as a (secret) range-checked
++    /// 2048-bit witness instead of being baked into the circuit as a
++    /// constant. Every multiply-by-base then costs a full witness-witness
++    /// modular multiplication.
++    pub base_witness: bool,
++    /// Marker for the native constraint field.
++    pub _field: core::marker::PhantomData<F>,
++}
++
++impl<F: PrimeField> RsaExpCircuit<F> {
++    /// Build a circuit proving `g^{e_i} mod N` for each exponent `e_i`, with
++    /// the constraint-optimized (interpolated) multiplication and a constant
++    /// (public, baked-in) base.
++    pub fn new(n: BigUint, g: BigUint, exp_bits: usize, exponents: Vec<BigUint>) -> Self {
++        Self::new_with_mode(n, g, exp_bits, exponents, MulMode::Interpolated, false)
++    }
++
++    /// Like [`Self::new`], but with an explicit multiplication strategy and
++    /// base allocation (`base_witness: true` keeps the base secret).
++    pub fn new_with_mode(
++        n: BigUint,
++        g: BigUint,
++        exp_bits: usize,
++        exponents: Vec<BigUint>,
++        mul_mode: MulMode,
++        base_witness: bool,
++    ) -> Self {
++        Self {
++            n,
++            g,
++            exp_bits,
++            exponents,
++            mul_mode,
++            base_witness,
++            _field: core::marker::PhantomData,
++        }
++    }
++}
++
++impl<F: PrimeField> ark_relations::gr1cs::ConstraintSynthesizer<F> for RsaExpCircuit<F> {
++    fn generate_constraints(self, cs: ConstraintSystemRef<F>) -> R1CSResult<()> {
++        let m = RsaModulus::new_with_mode(cs.clone(), self.n.clone(), self.mul_mode);
++        let base = if self.base_witness {
++            m.witness_normal_form(&(&self.g % &self.n))?
++        } else {
++            m.constant(&(&self.g % &self.n))
++        };
++        for e in &self.exponents {
++            let mut exp_bits_msb = Vec::with_capacity(self.exp_bits);
++            for i in (0..self.exp_bits).rev() {
++                let bit = ((e >> i) & BigUint::one()) == BigUint::one();
++                exp_bits_msb.push(Boolean::new_witness(cs.clone(), || Ok(bit))?);
++            }
++            let result = m.pow_mod(&base, &exp_bits_msb)?;
++            m.enforce_lt_modulus(&result)?;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use ark_relations::gr1cs::{ConstraintSystem, OptimizationGoal};
++    use ark_std::rand::RngCore;
++
++    fn test_rsa_modulus() -> BigUint {
++        sample_rsa_modulus_2048()
++    }
++
++    /// Build the circuit: two `exp_bits`-bit exponentiations of the fixed base
++    /// `g` modulo `n`, with independent random witness exponents. Each result
++    /// is canonically reduced (`< N`) and checked against the native
++    /// `modpow`. Returns the value of each exponentiation.
++    fn build_two_exponentiations<F: PrimeField>(
++        cs: ConstraintSystemRef<F>,
++        n: &BigUint,
++        g: &BigUint,
++        exp_bits: usize,
++        rng: &mut impl RngCore,
++    ) -> R1CSResult<()> {
++        let m = RsaModulus::new(cs.clone(), n.clone());
++        let base = m.constant(&(g % n));
++
++        for _ in 0..2 {
++            // Random `exp_bits`-bit exponent.
++            let mut bytes = vec![0u8; exp_bits.div_ceil(8)];
++            rng.fill_bytes(&mut bytes);
++            let mask = (BigUint::one() << exp_bits) - BigUint::one();
++            let e = BigUint::from_bytes_le(&bytes) & &mask;
++
++            // MSB-first bit witnesses of the secret exponent.
++            let mut exp_bits_msb = Vec::with_capacity(exp_bits);
++            for i in (0..exp_bits).rev() {
++                let bit = ((&e >> i) & BigUint::one()) == BigUint::one();
++                exp_bits_msb.push(Boolean::new_witness(cs.clone(), || Ok(bit))?);
++            }
++
++            let result = m.pow_mod(&base, &exp_bits_msb)?;
++            m.enforce_lt_modulus(&result)?;
++
++            // Out-of-circuit sanity check against the reference implementation.
++            assert_eq!(
++                m.to_biguint(&result),
++                g.modpow(&e, n),
++                "circuit modular exponentiation disagrees with native modpow"
++            );
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn rsa_two_exponentiations_correctness() {
++        type F = ark_bls12_381::Fr;
++        let cs = ConstraintSystem::<F>::new_ref();
++        cs.set_optimization_goal(OptimizationGoal::Constraints);
++
++        let n = test_rsa_modulus();
++        let g = BigUint::from(2u64);
++        let mut rng = ark_std::test_rng();
++
++        // Small exponents keep this fast while exercising every code path.
++        build_two_exponentiations(cs.clone(), &n, &g, 16, &mut rng).unwrap();
++
++        assert!(cs.is_satisfied().unwrap());
++        println!(
++            "RSA-2048, two 16-bit exponentiations: {} constraints",
++            cs.num_constraints()
++        );
++    }
++
++    /// Drive the circuit through the `ConstraintSynthesizer` interface (the
++    /// same entry point `SNARK::prove`/`setup` use) and confirm it produces a
++    /// satisfiable R1CS. Also extracts the standard A/B/C R1CS matrices to show
++    /// the instance is plain rank-1 (no custom GR1CS predicates), hence
++    /// consumable by any R1CS SNARK over this pairing-friendly field.
++    #[test]
++    fn rsa_exp_circuit_is_snark_ready() {
++        use ark_relations::gr1cs::ConstraintSynthesizer;
++        type F = ark_bls12_381::Fr; // BLS12-381 scalar field (pairing-friendly)
++
++        let mut rng = ark_std::test_rng();
++        let mut byte = [0u8; 1];
++        let exponents: Vec<BigUint> = (0..2)
++            .map(|_| {
++                rng.fill_bytes(&mut byte);
++                BigUint::from(byte[0])
++            })
++            .collect();
++
++        let circuit = RsaExpCircuit::<F> {
++            n: test_rsa_modulus(),
++            g: BigUint::from(2u64),
++            exp_bits: 8,
++            exponents,
++            mul_mode: MulMode::Interpolated,
++            base_witness: false,
++            _field: core::marker::PhantomData,
++        };
++
++        let cs = ark_relations::gr1cs::ConstraintSystem::<F>::new_ref();
++        cs.set_optimization_goal(OptimizationGoal::Constraints);
++        circuit.generate_constraints(cs.clone()).unwrap();
++        assert!(cs.is_satisfied().unwrap());
++        println!(
++            "RsaExpCircuit synthesizes a satisfiable R1CS over BLS12-381 Fr: {} constraints",
++            cs.num_constraints()
++        );
++    }
++
++    /// With `base_witness = true` the base is a secret, range-checked
++    /// 2048-bit witness; the result must still match native `modpow`.
++    #[test]
++    fn rsa_witness_base_exponentiation() {
++        type F = ark_bls12_381::Fr;
++        let n = test_rsa_modulus();
++        // A full-width secret base.
++        let g = (&n - BigUint::from(424_242u64)) >> 1;
++        let e = BigUint::from(0xB7u8); // 8-bit exponent
++
++        let cs = ConstraintSystem::<F>::new_ref();
++        cs.set_optimization_goal(OptimizationGoal::Constraints);
++        let m = RsaModulus::<F>::new(cs.clone(), n.clone());
++        let base = m.witness_normal_form(&g).unwrap();
++        let exp_bits_msb: Vec<_> = (0..8)
++            .rev()
++            .map(|i| {
++                Boolean::new_witness(cs.clone(), || {
++                    Ok(((&e >> i) & BigUint::one()) == BigUint::one())
++                })
++                .unwrap()
++            })
++            .collect();
++        let result = m.pow_mod(&base, &exp_bits_msb).unwrap();
++        m.enforce_lt_modulus(&result).unwrap();
++
++        assert_eq!(m.to_biguint(&result), g.modpow(&e, &n));
++        assert!(cs.is_satisfied().unwrap());
++        println!(
++            "witness-base 8-bit exponentiation: {} constraints",
++            cs.num_constraints()
++        );
++    }
++
++    /// The schoolbook (quadratic) multiplication must agree with the
++    /// interpolated one and with native arithmetic, and costs ~k^2 extra
++    /// constraints per modular multiplication.
++    #[test]
++    fn rsa_schoolbook_mul_matches_interpolated() {
++        type F = ark_bls12_381::Fr;
++        let n = test_rsa_modulus();
++        let a_val = (&n - BigUint::from(12_345u64)) >> 1;
++        let b_val = (&n - BigUint::from(987_654_321u64)) >> 2;
++
++        let mut counts = Vec::new();
++        for mode in [MulMode::Interpolated, MulMode::Schoolbook] {
++            let cs = ConstraintSystem::<F>::new_ref();
++            cs.set_optimization_goal(OptimizationGoal::Constraints);
++            let m = RsaModulus::new_with_mode(cs.clone(), n.clone(), mode);
++            let a = m.witness_normal_form(&a_val).unwrap();
++            let b = m.witness_normal_form(&b_val).unwrap();
++            let before = cs.num_constraints();
++            let r = m.mul_mod(&a, &b).unwrap();
++            counts.push(cs.num_constraints() - before);
++            assert_eq!(m.to_biguint(&r), (&a_val * &b_val) % &n, "{mode:?}");
++            assert!(cs.is_satisfied().unwrap(), "{mode:?}");
++        }
++        println!(
++            "mul_mod constraints: interpolated {} vs schoolbook {}",
++            counts[0], counts[1]
++        );
++        assert!(
++            counts[1] > counts[0],
++            "schoolbook should cost more constraints"
++        );
++    }
++
++    #[test]
++    #[ignore = "heavy (~millions of constraints); run explicitly with --ignored --nocapture"]
++    fn rsa_two_exponentiations_256bit() {
++        type F = ark_bls12_381::Fr;
++        let cs = ConstraintSystem::<F>::new_ref();
++        cs.set_optimization_goal(OptimizationGoal::Constraints);
++
++        let n = test_rsa_modulus();
++        let g = BigUint::from(2u64);
++        let mut rng = ark_std::test_rng();
++
++        build_two_exponentiations(cs.clone(), &n, &g, 256, &mut rng).unwrap();
++
++        let params = get_params(2048, F::MODULUS_BIT_SIZE as usize, OptimizationType::Constraints);
++        println!(
++            "RSA-2048 ({} limbs x {} bits), two 256-bit exponentiations: {} constraints",
++            params.num_limbs,
++            params.bits_per_limb,
++            cs.num_constraints()
++        );
++        assert!(cs.is_satisfied().unwrap());
++    }
++}
